@@ -35,6 +35,13 @@ func main() {
 }
 ```
 
+## Security note
+
+Without batching, each point is sent as an HTTP `POST` to `https://api.ezstat.dev/ez` with the
+key and the point in the form-encoded body, never in the URL. A refusal that arrives as HTTP 200
+with `{"status":"error","msg":"..."}` is returned as an error. The error text never contains your
+API key.
+
 ## Async Methods (Fire-and-Forget)
 
 For high-performance scenarios where you don't want tracking to block your application:

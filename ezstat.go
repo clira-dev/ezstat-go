@@ -29,7 +29,7 @@ import (
 
 // Version is the version of this SDK. Batch requests send it in the
 // User-Agent header.
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 // Batching limits and timings.
 const (
@@ -151,37 +151,92 @@ func (c *Client) Value(stat string, value float64) error {
 	return c.counts.record(c.send(stat, nil, &value))
 }
 
-// send sends a stat to the EzStat API.
+// send sends one stat to the EzStat API: a POST with the key and the point in
+// the form-encoded body (the StatHat-compatible /ez form that the JavaScript
+// SDK uses), never in the URL. A refusal can arrive as HTTP 200 with a body
+// whose "status" is "error", so the body is read; the error then carries the
+// server's message, with the API key redacted.
 func (c *Client) send(stat string, count *int, value *float64) error {
-	params := url.Values{}
-	params.Set("ezkey", c.apiKey)
-	params.Set("stat", stat)
+	form := url.Values{}
+	form.Set("ezkey", c.apiKey)
+	form.Set("stat", stat)
 
 	if count != nil {
-		params.Set("count", fmt.Sprintf("%d", *count))
+		form.Set("count", fmt.Sprintf("%d", *count))
 	}
 	if value != nil {
-		params.Set("value", fmt.Sprintf("%f", *value))
+		form.Set("value", fmt.Sprintf("%f", *value))
 	}
 
-	url := fmt.Sprintf("%s?%s", c.baseURL, params.Encode())
+	req, err := http.NewRequest(http.MethodPost, singleURL(c.baseURL), strings.NewReader(form.Encode()))
+	if err != nil {
+		return withoutKey(err, c.apiKey)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := c.client.Get(url)
+	resp, err := c.client.Do(req)
 	if err != nil {
 		return withoutKey(err, c.apiKey)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ezstat: unexpected status code %d", resp.StatusCode)
+	answer, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBytes))
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return answerError(fmt.Sprintf("ezstat: unexpected status code %d", resp.StatusCode), answer, c.apiKey)
 	}
-
+	if readErr == nil && (isErrorAnswer(answer) || hasErrorField(answer)) {
+		return answerError(fmt.Sprintf("ezstat: error answer with status code %d", resp.StatusCode), answer, c.apiKey)
+	}
 	return nil
 }
 
+// singleURL is the per-point endpoint for a base URL. The default base URL
+// is the batch endpoint (.../api/ez); a point goes to .../ez, as in the
+// JavaScript SDK. Any other base URL is used as given.
+func singleURL(base string) string {
+	if strings.HasSuffix(base, "/api/ez") {
+		return strings.TrimSuffix(base, "/api/ez") + "/ez"
+	}
+	return base
+}
+
+// answerError builds an error from a refusal: the prefix, then the server's
+// message (its "msg", or "error" from the v1 API) when the body has one. The
+// API key is redacted from the result.
+func answerError(prefix string, body []byte, apiKey string) error {
+	var answer struct {
+		Msg   json.RawMessage `json:"msg"`
+		Error json.RawMessage `json:"error"`
+	}
+	text := ""
+	if json.Unmarshal(body, &answer) == nil {
+		for _, raw := range []json.RawMessage{answer.Msg, answer.Error} {
+			if len(raw) == 0 || string(raw) == "null" {
+				continue
+			}
+			var str string
+			if json.Unmarshal(raw, &str) == nil {
+				text = str
+			} else {
+				text = string(raw)
+			}
+			break
+		}
+	}
+	if len(text) > 200 {
+		text = text[:200]
+	}
+	if text != "" {
+		prefix += ": " + text
+	}
+	return errors.New(redactKey(prefix, apiKey))
+}
+
 // withoutKey takes the API key out of an error from the per-point request.
-// That request carries the key in its URL, and the error of a failed request
-// quotes the URL. The error keeps its type, so errors.As still finds the
+// The key is in the request body, not the URL, but a custom transport or a
+// proxy can still quote what it was given, so the error is scrubbed. The error keeps its type, so errors.As still finds the
 // *url.Error, its cause and its Timeout method.
 func withoutKey(err error, apiKey string) error {
 	if ue, ok := err.(*url.Error); ok {
@@ -1293,6 +1348,21 @@ func isErrorAnswer(body []byte) bool {
 		return false
 	}
 	return string(answer.Status) == `"error"`
+}
+
+// hasErrorField reports a JSON answer with a non-empty "error" (the /api/v1 shape).
+func hasErrorField(body []byte) bool {
+	var answer struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(body, &answer) != nil {
+		return false
+	}
+	switch string(answer.Error) {
+	case "", "null", "false", `""`:
+		return false
+	}
+	return true
 }
 
 func isTimeout(err error) bool {
