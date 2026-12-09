@@ -88,8 +88,11 @@ type Options struct {
 	// each batch it could not send. The API key never appears in these lines.
 	Logger *log.Logger
 	// DisableKeepAlive turns off connection reuse for single points (without
-	// batching): every Count or Value then opens a new connection, as 0.2.1
-	// did. Off unless set, so a client reuses its connections by default.
+	// batching): every Count or Value then opens a new connection. Off unless
+	// set, so a client reuses its connections by default. (0.2.1 also reused
+	// connections, through the process-wide default transport; 0.2.2 gives
+	// each client its own transport, with a 15 s idle limit and up to 32 idle
+	// connections, and Close() closes them.)
 	DisableKeepAlive bool
 }
 

@@ -48,8 +48,10 @@ Without batching, a client keeps its connections to the API open and reuses them
 points, so a program that records many points does not pay for a new TCP and TLS connection each
 time. Each client has its own transport (up to 32 idle connections, closed after 15 seconds
 idle, before a server's own idle limit). `Close()` closes the idle ones; the client still works
-afterwards. Set `Options{DisableKeepAlive: true}` to open a new connection for every point, as 0.2.1
-did.
+afterwards. Set `Options{DisableKeepAlive: true}` to open a new connection for every point. What
+0.2.2 changes against 0.2.1: 0.2.1 also reused connections for sends one after another, through the
+process-wide default transport; now each client has its own transport (15 s idle limit, up to 32
+idle connections) that `Close()` closes.
 
 If a reused connection breaks after the request was written, the point may already be stored, so
 the client does not send it again: the call returns an error and `Stats().Failed` counts it.

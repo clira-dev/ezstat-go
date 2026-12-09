@@ -2,9 +2,11 @@
 
 ## 0.2.2 (unreleased)
 
-- Without batching, every client keeps and reuses its connections (its own transport, up to 32 idle
-  connections, closed after 15 s idle). `Options{DisableKeepAlive: true}` turns it off. `Close()` now
-  also closes the idle connections.
+- Without batching, every client keeps and reuses its connections on a transport of its own (up to 32
+  idle connections, closed after 15 s idle). 0.2.1 also reused connections for sends one after
+  another, through the process-wide default transport; the change is the per-client transport.
+  `Options{DisableKeepAlive: true}` turns reuse off, and every point then opens a new connection.
+  `Close()` now also closes the idle connections.
 - A connection that breaks after the request was written is not retried: the point may already be
   stored. The call returns an error and is counted as failed.
 - The error text from a refusal is redacted before it is cut to 200 characters (a key at the cut is
