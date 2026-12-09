@@ -113,8 +113,8 @@ func TestPlainOKBodyThatIsNotJSONIsSuccess(t *testing.T) {
 	}
 }
 
-func TestVersionIs021(t *testing.T) {
-	if Version != "0.2.1" {
+func TestVersionIs022(t *testing.T) {
+	if Version != "0.2.2" {
 		t.Errorf("Version = %s", Version)
 	}
 }
