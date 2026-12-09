@@ -35,6 +35,34 @@ func main() {
 }
 ```
 
+## Security note
+
+Without batching, each point is sent as an HTTP `POST` to `https://api.ezstat.dev/ez` with the
+key and the point in the form-encoded body, never in the URL. A refusal that arrives as HTTP 200
+with `{"status":"error","msg":"..."}` is returned as an error. The error text never contains your
+API key.
+
+## Connections
+
+Without batching, a client keeps its connections to the API open and reuses them for the next
+points, so a program that records many points does not pay for a new TCP and TLS connection each
+time. Each client has its own transport (up to 32 idle connections, closed after 15 seconds
+idle, before a server's own idle limit). `Close()` closes the idle ones; the client still works
+afterwards. Set `Options{DisableKeepAlive: true}` to open a new connection for every point. What
+0.2.2 changes against 0.2.1: 0.2.1 also reused connections for sends one after another, through the
+process-wide default transport; now each client has its own transport (15 s idle limit, up to 32
+idle connections) that `Close()` closes.
+
+If a reused connection breaks after the request was written, the point may already be stored, so
+the client does not send it again: the call returns an error and `Stats().Failed` counts it.
+
+## Endpoint
+
+The default base URL is the batch endpoint `https://api.ezstat.dev/api/ez` (a trailing slash is
+ignored); without batching a point is posted to `https://api.ezstat.dev/ez`. Any other base URL is
+used as given for both. A proxy or a self-hosted server that only routes `/api/ez` needs a base URL
+that does not end in `/api/ez`.
+
 ## Async Methods (Fire-and-Forget)
 
 For high-performance scenarios where you don't want tracking to block your application:

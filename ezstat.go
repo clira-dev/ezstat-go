@@ -29,7 +29,7 @@ import (
 
 // Version is the version of this SDK. Batch requests send it in the
 // User-Agent header.
-const Version = "0.2.0"
+const Version = "0.2.2"
 
 // Batching limits and timings.
 const (
@@ -42,6 +42,8 @@ const (
 	connectRetryWait  = time.Second       // wait after a connection could not be opened
 	maxRetryAfter     = 300 * time.Second // a longer Retry-After is treated as this
 	keepAliveIdle     = 30 * time.Second  // an idle connection is closed after this
+	pointIdleConn     = 15 * time.Second  // an idle per-point connection is closed after this (before a server's own idle limit)
+	pointMaxIdle      = 32                // idle per-point connections kept for the host
 	senderIdleExit    = 30 * time.Second  // the flusher ends when nothing has been queued for this long
 	maxAnswerBytes    = 64 << 10          // the part of an answer that is read
 	maxStatNameLength = 128
@@ -85,6 +87,13 @@ type Options struct {
 	// Logger, when set, gets one line for each point batching refuses and
 	// each batch it could not send. The API key never appears in these lines.
 	Logger *log.Logger
+	// DisableKeepAlive turns off connection reuse for single points (without
+	// batching): every Count or Value then opens a new connection. Off unless
+	// set, so a client reuses its connections by default. (0.2.1 also reused
+	// connections, through the process-wide default transport; 0.2.2 gives
+	// each client its own transport, with a 15 s idle limit and up to 32 idle
+	// connections, and Close() closes them.)
+	DisableKeepAlive bool
 }
 
 // Stats counts points by outcome since the client was created.
@@ -105,8 +114,39 @@ func NewClient(apiKey string) *Client {
 		apiKey:  apiKey,
 		timeout: 5 * time.Second,
 		baseURL: "https://api.ezstat.dev/api/ez",
-		client:  &http.Client{Timeout: 5 * time.Second},
-		counts:  &counters{},
+		client: &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: newPointTransport(),
+			// A redirect is not followed: on a 307 or 308 Go would re-send the
+			// POST, with the key in its body, to the new location, and on a 301
+			// or 302 it would ask the new location with a GET. Either way the
+			// answer is not EzStat's verdict. A 3xx answer counts as a failure.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		counts: &counters{},
+	}
+}
+
+// newPointTransport is the transport of one client's single-point sends. It
+// is the client's own, not http.DefaultTransport: it keeps up to pointMaxIdle
+// idle connections for the host (the default keeps two, which a program that
+// records points from many goroutines outruns), and it closes an idle one
+// after pointIdleConn, before a server's own idle limit, so a connection the
+// server has closed is rarely picked. A connection that fails anyway is not
+// retried by the client once the request was written: the point may already be
+// stored (see the README).
+func newPointTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          pointMaxIdle,
+		MaxIdleConnsPerHost:   pointMaxIdle,
+		IdleConnTimeout:       pointIdleConn,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
 	}
 }
 
@@ -114,6 +154,9 @@ func NewClient(apiKey string) *Client {
 // zero Options it is the same as NewClient.
 func NewClientWithOptions(apiKey string, opts Options) *Client {
 	c := NewClient(apiKey)
+	if opts.DisableKeepAlive {
+		c.client.Transport.(*http.Transport).DisableKeepAlives = true
+	}
 	if opts.Timeout > 0 {
 		c.SetTimeout(opts.Timeout)
 	}
@@ -151,37 +194,96 @@ func (c *Client) Value(stat string, value float64) error {
 	return c.counts.record(c.send(stat, nil, &value))
 }
 
-// send sends a stat to the EzStat API.
+// send sends one stat to the EzStat API: a POST with the key and the point in
+// the form-encoded body (the StatHat-compatible /ez form that the JavaScript
+// SDK uses), never in the URL. A refusal can arrive as HTTP 200 with a body
+// whose "status" is "error", so the body is read; the error then carries the
+// server's message, with the API key redacted.
 func (c *Client) send(stat string, count *int, value *float64) error {
-	params := url.Values{}
-	params.Set("ezkey", c.apiKey)
-	params.Set("stat", stat)
+	form := url.Values{}
+	form.Set("ezkey", c.apiKey)
+	form.Set("stat", stat)
 
 	if count != nil {
-		params.Set("count", fmt.Sprintf("%d", *count))
+		form.Set("count", fmt.Sprintf("%d", *count))
 	}
 	if value != nil {
-		params.Set("value", fmt.Sprintf("%f", *value))
+		form.Set("value", fmt.Sprintf("%f", *value))
 	}
 
-	url := fmt.Sprintf("%s?%s", c.baseURL, params.Encode())
+	req, err := http.NewRequest(http.MethodPost, singleURL(c.baseURL), strings.NewReader(form.Encode()))
+	if err != nil {
+		return withoutKey(err, c.apiKey)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := c.client.Get(url)
+	resp, err := c.client.Do(req)
 	if err != nil {
 		return withoutKey(err, c.apiKey)
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ezstat: unexpected status code %d", resp.StatusCode)
+	answer, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBytes))
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return answerError(fmt.Sprintf("ezstat: unexpected status code %d", resp.StatusCode), answer, c.apiKey)
 	}
-
+	if readErr == nil && (isErrorAnswer(answer) || hasErrorField(answer)) {
+		return answerError(fmt.Sprintf("ezstat: error answer with status code %d", resp.StatusCode), answer, c.apiKey)
+	}
 	return nil
 }
 
+// singleURL is the per-point endpoint for a base URL. The default base URL
+// is the batch endpoint (.../api/ez); a point goes to .../ez, as in the
+// JavaScript SDK; a trailing slash on it is ignored for that match
+// (".../api/ez/" is the same endpoint). Any other base URL is used as given.
+func singleURL(base string) string {
+	trimmed := strings.TrimRight(base, "/")
+	if strings.HasSuffix(trimmed, "/api/ez") {
+		return strings.TrimSuffix(trimmed, "/api/ez") + "/ez"
+	}
+	return base
+}
+
+// answerError builds an error from a refusal: the prefix, then the server's
+// message (its "msg", or "error" from the v1 API) when the body has one. The
+// API key is redacted from the result.
+func answerError(prefix string, body []byte, apiKey string) error {
+	var answer struct {
+		Msg   json.RawMessage `json:"msg"`
+		Error json.RawMessage `json:"error"`
+	}
+	text := ""
+	if json.Unmarshal(body, &answer) == nil {
+		for _, raw := range []json.RawMessage{answer.Msg, answer.Error} {
+			if len(raw) == 0 || string(raw) == "null" {
+				continue
+			}
+			var str string
+			if json.Unmarshal(raw, &str) == nil {
+				text = str
+			} else {
+				text = string(raw)
+			}
+			break
+		}
+	}
+	// Redact first, then cut: a key that straddles the cut is never shown in part.
+	text = redactKey(text, apiKey)
+	if len(text) > 200 {
+		text = text[:200]
+	}
+	if text != "" {
+		prefix += ": " + text
+	}
+	return errors.New(redactKey(prefix, apiKey))
+}
+
 // withoutKey takes the API key out of an error from the per-point request.
-// That request carries the key in its URL, and the error of a failed request
-// quotes the URL. The error keeps its type, so errors.As still finds the
+// The key is in the request body, not the URL, but a custom transport or a
+// proxy can still quote what it was given, so the error is scrubbed. The error keeps its type, so errors.As still finds the
 // *url.Error, its cause and its Timeout method.
 func withoutKey(err error, apiKey string) error {
 	if ue, ok := err.(*url.Error); ok {
@@ -235,9 +337,12 @@ func (c *Client) Flush() error {
 // counted as failed, and Close returns an error if some of the points still
 // queued were not sent. Go has no exit hook, so call Close before the
 // program exits (for example with defer in main). Points recorded after
-// Close are refused. Close is safe to call more than once; without batching
-// it does nothing.
+// Close are refused. Close is safe to call more than once. It also closes the
+// idle connections of the single-point sends; the client can still be used
+// afterwards and opens a new connection when it needs one (without batching,
+// Close does only that).
 func (c *Client) Close() error {
+	defer c.client.CloseIdleConnections()
 	if c.batch == nil {
 		return nil
 	}
@@ -1284,15 +1389,30 @@ func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
 }
 
 // isErrorAnswer reports a JSON answer whose "status" is "error". Some
-// refusals can arrive with HTTP 200 and such a body.
+// refusals can arrive with HTTP 200 and such a body. Keys are matched exactly
+// (encoding/json would match "Status" too); the shared rule of the SDKs.
 func isErrorAnswer(body []byte) bool {
-	var answer struct {
-		Status json.RawMessage `json:"status"`
-	}
+	var answer map[string]json.RawMessage
 	if json.Unmarshal(body, &answer) != nil {
 		return false
 	}
-	return string(answer.Status) == `"error"`
+	return string(answer["status"]) == `"error"`
+}
+
+// hasErrorField reports a JSON answer whose "error" is a non-empty string or
+// true (the /api/v1 shape). Other values (0, false, null, "", [], {}) are not a
+// refusal. The same rule in every SDK.
+func hasErrorField(body []byte) bool {
+	var answer map[string]json.RawMessage
+	if json.Unmarshal(body, &answer) != nil {
+		return false
+	}
+	raw := answer["error"]
+	if string(raw) == "true" {
+		return true
+	}
+	var str string
+	return json.Unmarshal(raw, &str) == nil && str != ""
 }
 
 func isTimeout(err error) bool {
@@ -1310,11 +1430,30 @@ func redactKey(s, key string) string {
 		return s
 	}
 	quoted, _ := json.Marshal(key)
-	forms := []string{key, url.QueryEscape(key), url.PathEscape(key), string(quoted[1 : len(quoted)-1])}
+	qe := url.QueryEscape(key)
+	// The raw key, the form encoding (a space as + and as %20), the path encoding,
+	// the strict percent encoding of every byte outside the unreserved set, and JSON.
+	forms := []string{key, qe, strings.ReplaceAll(qe, "+", "%20"), url.PathEscape(key), strictEscape(key), string(quoted[1 : len(quoted)-1])}
 	for _, form := range forms {
 		if form != "" {
 			s = strings.ReplaceAll(s, form, "[redacted]")
 		}
 	}
 	return s
+}
+
+// strictEscape percent-encodes every byte that is not an unreserved character
+// (letters, digits, - . _ ~), the form a client or a proxy writes when it
+// escapes a whole key, including & = + and /.
+func strictEscape(key string) string {
+	var b strings.Builder
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~' {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
 }
