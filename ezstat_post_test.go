@@ -1,6 +1,7 @@
 package ezstat
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -124,5 +125,47 @@ func TestHTTP200WithErrorFieldIsAnError(t *testing.T) {
 	err := c.Count("signups", 1)
 	if err == nil || !strings.Contains(err.Error(), "invalid api key") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// /ez answers 301, 302, 307 or 308 pointing at another local port. The key-bearing body
+// must never reach the redirect target, and the call must return an error.
+func TestRedirectsAreNotFollowedAndAreFailures(t *testing.T) {
+	for _, code := range []int{301, 302, 307, 308} {
+		var mu sync.Mutex
+		var target []string
+		tgt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			target = append(target, r.Method+" "+r.URL.RequestURI()+" "+string(b))
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}))
+		sourceHits := 0
+		src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			sourceHits++
+			mu.Unlock()
+			w.Header().Set("Location", tgt.URL+"/ez")
+			w.WriteHeader(code)
+		}))
+		c := NewClientWithOptions(testKey, Options{BaseURL: src.URL + "/api/ez"})
+		err := c.Count("signups", 1)
+		mu.Lock()
+		if len(target) != 0 {
+			t.Errorf("%d: the redirect target was reached: %v", code, target)
+		}
+		if sourceHits != 1 {
+			t.Errorf("%d: source hits = %d, want 1", code, sourceHits)
+		}
+		mu.Unlock()
+		if err == nil {
+			t.Errorf("%d: a redirect was treated as success", code)
+		}
+		if s := c.Stats(); s.Failed != 1 || s.Sent != 0 {
+			t.Errorf("%d: stats = %+v", code, s)
+		}
+		src.Close()
+		tgt.Close()
 	}
 }

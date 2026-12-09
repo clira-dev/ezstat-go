@@ -105,8 +105,17 @@ func NewClient(apiKey string) *Client {
 		apiKey:  apiKey,
 		timeout: 5 * time.Second,
 		baseURL: "https://api.ezstat.dev/api/ez",
-		client:  &http.Client{Timeout: 5 * time.Second},
-		counts:  &counters{},
+		client: &http.Client{
+			Timeout: 5 * time.Second,
+			// A redirect is not followed: on a 307 or 308 Go would re-send the
+			// POST, with the key in its body, to the new location, and on a 301
+			// or 302 it would ask the new location with a GET. Either way the
+			// answer is not EzStat's verdict. A 3xx answer counts as a failure.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		counts: &counters{},
 	}
 }
 
