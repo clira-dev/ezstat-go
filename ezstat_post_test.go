@@ -36,7 +36,7 @@ func mockServer(t *testing.T, status int, body string) (*httptest.Server, func()
 
 func TestUnbatchedSendIsPostWithKeyInBodyNotUrl(t *testing.T) {
 	srv, last := mockServer(t, 200, `{"status":"ok"}`)
-	c := NewClientWithOptions(testKey, Options{BaseURL: srv.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: srv.URL + "/api/ez"})
 	if err := c.Count("signups", 3); err != nil {
 		t.Fatalf("Count returned %v", err)
 	}
@@ -67,7 +67,7 @@ func TestUnbatchedSendIsPostWithKeyInBodyNotUrl(t *testing.T) {
 
 func TestUnbatchedValueSendsValueInBody(t *testing.T) {
 	srv, last := mockServer(t, 200, `{"status":"ok"}`)
-	c := NewClientWithOptions(testKey, Options{BaseURL: srv.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: srv.URL + "/api/ez"})
 	if err := c.Value("latency", 42.5); err != nil {
 		t.Fatalf("Value returned %v", err)
 	}
@@ -80,7 +80,7 @@ func TestUnbatchedValueSendsValueInBody(t *testing.T) {
 
 func TestHTTP200WithErrorBodyIsAnErrorAndKeyIsRedacted(t *testing.T) {
 	srv, _ := mockServer(t, 200, `{"status":"error","msg":"datapoint limit reached for `+testKey+`"}`)
-	c := NewClientWithOptions(testKey, Options{BaseURL: srv.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: srv.URL + "/api/ez"})
 	err := c.Count("signups", 1)
 	if err == nil {
 		t.Fatal("a 200 with status=error was treated as success")
@@ -98,7 +98,7 @@ func TestHTTP200WithErrorBodyIsAnErrorAndKeyIsRedacted(t *testing.T) {
 
 func TestV1StyleErrorFieldIsSurfaced(t *testing.T) {
 	srv, _ := mockServer(t, 401, `{"error":"invalid api key"}`)
-	c := NewClientWithOptions(testKey, Options{BaseURL: srv.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: srv.URL + "/api/ez"})
 	err := c.Count("signups", 1)
 	if err == nil || !strings.Contains(err.Error(), "invalid api key") || !strings.Contains(err.Error(), "401") {
 		t.Errorf("err = %v", err)
@@ -107,21 +107,21 @@ func TestV1StyleErrorFieldIsSurfaced(t *testing.T) {
 
 func TestPlainOKBodyThatIsNotJSONIsSuccess(t *testing.T) {
 	srv, _ := mockServer(t, 200, `ok`)
-	c := NewClientWithOptions(testKey, Options{BaseURL: srv.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: srv.URL + "/api/ez"})
 	if err := c.Count("signups", 1); err != nil {
 		t.Errorf("err = %v", err)
 	}
 }
 
-func TestVersionIs022(t *testing.T) {
-	if Version != "0.2.2" {
+func TestVersionIs041(t *testing.T) {
+	if Version != "0.4.1" {
 		t.Errorf("Version = %s", Version)
 	}
 }
 
 func TestHTTP200WithErrorFieldIsAnError(t *testing.T) {
 	srv, _ := mockServer(t, 200, `{"error":"invalid api key"}`)
-	c := NewClientWithOptions(testKey, Options{BaseURL: srv.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: srv.URL + "/api/ez"})
 	err := c.Count("signups", 1)
 	if err == nil || !strings.Contains(err.Error(), "invalid api key") {
 		t.Errorf("err = %v", err)
@@ -149,7 +149,7 @@ func TestRedirectsAreNotFollowedAndAreFailures(t *testing.T) {
 			w.Header().Set("Location", tgt.URL+"/ez")
 			w.WriteHeader(code)
 		}))
-		c := NewClientWithOptions(testKey, Options{BaseURL: src.URL + "/api/ez"})
+		c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: src.URL + "/api/ez"})
 		err := c.Count("signups", 1)
 		mu.Lock()
 		if len(target) != 0 {

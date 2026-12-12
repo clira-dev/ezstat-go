@@ -60,7 +60,7 @@ func (cs *countingServer) statCount(stat string) int {
 
 func TestKeepAliveIsDefaultOneConnectionForManySends(t *testing.T) {
 	cs := newCountingServer(t, nil)
-	c := NewClientWithOptions(testKey, Options{BaseURL: cs.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: cs.URL + "/api/ez"})
 	defer c.Close()
 	const n = 25
 	for i := 0; i < n; i++ {
@@ -81,7 +81,7 @@ func TestKeepAliveIsDefaultOneConnectionForManySends(t *testing.T) {
 
 func TestKeepAliveOptOutOpensAConnectionPerSend(t *testing.T) {
 	cs := newCountingServer(t, nil)
-	c := NewClientWithOptions(testKey, Options{BaseURL: cs.URL + "/api/ez", DisableKeepAlive: true})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: cs.URL + "/api/ez", DisableKeepAlive: true})
 	const n = 5
 	for i := 0; i < n; i++ {
 		if err := c.Count("signups", 1); err != nil {
@@ -95,7 +95,7 @@ func TestKeepAliveOptOutOpensAConnectionPerSend(t *testing.T) {
 
 func TestConcurrentSendsReuseUpToThePoolSize(t *testing.T) {
 	cs := newCountingServer(t, nil)
-	c := NewClientWithOptions(testKey, Options{BaseURL: cs.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: cs.URL + "/api/ez"})
 	defer c.Close()
 	for round := 0; round < 3; round++ {
 		var wg sync.WaitGroup
@@ -117,7 +117,7 @@ func TestConcurrentSendsReuseUpToThePoolSize(t *testing.T) {
 
 func TestReconnectsAfterTheServerClosesTheConnection(t *testing.T) {
 	cs := newCountingServer(t, nil)
-	c := NewClientWithOptions(testKey, Options{BaseURL: cs.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: cs.URL + "/api/ez"})
 	defer c.Close()
 	if err := c.Count("a", 1); err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func TestReconnectsWhenTheServerAnswersConnectionClose(t *testing.T) {
 		w.Header().Set("Connection", "close")
 		return false
 	})
-	c := NewClientWithOptions(testKey, Options{BaseURL: cs.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: cs.URL + "/api/ez"})
 	defer c.Close()
 	for i := 0; i < 4; i++ {
 		if err := c.Count("x", 1); err != nil {
@@ -166,7 +166,7 @@ func TestNoDuplicateWhenTheConnectionDiesAfterTheRequestWasRead(t *testing.T) {
 		}
 		return false
 	})
-	c := NewClientWithOptions(testKey, Options{BaseURL: cs.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: cs.URL + "/api/ez"})
 	defer c.Close()
 	if err := c.Count("warm", 1); err != nil { // the connection is now reused
 		t.Fatal(err)
@@ -198,7 +198,7 @@ func TestTimeoutStillAppliesWithKeepAlive(t *testing.T) {
 		return false
 	})
 	defer close(release)
-	c := NewClientWithOptions(testKey, Options{BaseURL: cs.URL + "/api/ez", Timeout: 300 * time.Millisecond})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: cs.URL + "/api/ez", Timeout: 300 * time.Millisecond})
 	defer c.Close()
 	if err := c.Count("fast", 1); err != nil {
 		t.Fatal(err)
@@ -221,7 +221,7 @@ func TestRedirectIsStillRefusedWithKeepAlive(t *testing.T) {
 		w.WriteHeader(307)
 	}))
 	defer src.Close()
-	c := NewClientWithOptions(testKey, Options{BaseURL: src.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: src.URL + "/api/ez"})
 	defer c.Close()
 	for i := 0; i < 3; i++ {
 		if err := c.Count("x", 1); err == nil {
@@ -238,7 +238,7 @@ func TestKeyAtTheCutIsNotShownInPart(t *testing.T) {
 	for _, pad := range []int{180, 188, 192, 196, 199, 200} {
 		msg := strings.Repeat("x", pad) + testKey + " tail"
 		srv, _ := mockServer(t, 200, fmt.Sprintf(`{"status":"error","msg":%q}`, msg))
-		c := NewClientWithOptions(testKey, Options{BaseURL: srv.URL + "/api/ez"})
+		c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: srv.URL + "/api/ez"})
 		err := c.Count("s", 1)
 		if err == nil {
 			t.Fatal("expected an error")
@@ -304,7 +304,7 @@ func TestErrorAnswerRuleIsTheSharedOne(t *testing.T) {
 	// Only the first 64 KiB of an answer are read: an error after that is not seen.
 	big := `{"pad":"` + strings.Repeat("x", 70<<10) + `","status":"error"}`
 	srv, _ := mockServer(t, 200, big)
-	c := NewClientWithOptions(testKey, Options{BaseURL: srv.URL + "/api/ez"})
+	c := NewClientWithOptions(testKey, Options{DisableBatching: true, BaseURL: srv.URL + "/api/ez"})
 	if err := c.Count("s", 1); err != nil {
 		t.Errorf("a 70 KB answer with the error last: %v", err)
 	}

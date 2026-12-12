@@ -1,20 +1,25 @@
 // Package ezstat provides simple stat tracking for Go applications.
 //
-// By default every Count or Value call sends one request. A client made with
-// NewClientWithOptions and Options{Batch: true} keeps points in memory and
-// sends them together; call Close before the program exits.
+// Since 0.4.0 a client keeps points in memory and sends them together
+// (batching is on by default); Options{DisableBatching: true} sends every
+// Count or Value call as its own request. Go has no exit hook: call Close
+// before the program exits (for example with defer in main), or points still
+// waiting are lost.
 package ezstat
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math"
-	"math/rand"
+	mrand "math/rand"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -25,32 +30,58 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // Version is the version of this SDK. Batch requests send it in the
 // User-Agent header.
-const Version = "0.2.2"
+const Version = "0.4.1"
+
+// Flush jitter: a timed flush waits the flush interval in use (10 s by
+// default, 1 s with Options.Fast, Options.FlushInterval when set) times a
+// factor drawn from [1-j, 1+j], j = Options.FlushJitter
+// (DefaultFlushJitter when nil), drawn again for every flush, so clients
+// started together do not flush in lockstep. 0 turns it off; larger values
+// are capped at MaxFlushJitter. The jittered wait is not clamped to
+// MaxFlushInterval: a 30 s interval may wait up to 36 s (45 s with the
+// maximum jitter).
+const (
+	DefaultFlushJitter = 0.2
+	MaxFlushJitter     = 0.5
+)
 
 // Batching limits and timings.
 const (
-	maxBatchPoints    = 100               // points in one batch request
-	maxBatchBytes     = 7168              // bytes of JSON body in one batch request (7 KiB)
-	flushInterval     = time.Second       // the oldest waiting point is sent within this
-	maxBufferPoints   = 10000             // points waiting; more drops the oldest
-	maxTries          = 3                 // attempts per batch, the first one included
-	maxJitter         = time.Second       // up to this much is added to every retry wait
-	connectRetryWait  = time.Second       // wait after a connection could not be opened
-	maxRetryAfter     = 300 * time.Second // a longer Retry-After is treated as this
-	keepAliveIdle     = 30 * time.Second  // an idle connection is closed after this
-	pointIdleConn     = 15 * time.Second  // an idle per-point connection is closed after this (before a server's own idle limit)
-	pointMaxIdle      = 32                // idle per-point connections kept for the host
-	senderIdleExit    = 30 * time.Second  // the flusher ends when nothing has been queued for this long
-	maxAnswerBytes    = 64 << 10          // the part of an answer that is read
-	maxStatNameLength = 128
-	maxAbsNumber      = 1e15
-	maxAbsCount       = 1000000000000000 // 1e15 as an integer
-	batchSuffix       = "]}"
-	userAgent         = "ezstat-go/" + Version
+	maxBatchPoints     = 1000             // points in one batch request (the server takes 1000)
+	reducedBatchPoints = 100              // the points cap after a heavy batch got a 429 with Retry-After
+	maxBatchBytes      = 64 << 10         // bytes of JSON body in one batch request (the server takes 1,000,000)
+	flushInterval      = 10 * time.Second // the oldest waiting point is sent after this x U(1-j, 1+j) (flush jitter)
+	fastFlushInterval  = time.Second      // the same, with Options.Fast
+	maxFlushInterval   = 30 * time.Second // Options.FlushInterval is clamped to this (the jittered wait is not clamped)
+	maxBufferPoints    = 10000            // points waiting; more drops the oldest
+	maxTries           = 5                // attempts per batch, the first one included
+	maxTriesLimit      = 20               // Options.MaxTries is capped at this
+	maxJitter          = time.Second      // up to this much is added to a Retry-After wait
+	backoffBase        = 500 * time.Millisecond
+	backoffMax         = 30 * time.Second
+	connectRetryWait   = time.Second // kept for the tests' timing knob; retries use the backoff
+	compressMinPoints  = 10          // a batch of this many points or more is zstd-compressed
+	zstdLevel          = 3
+	maxCompressed      = 256 << 10         // a compressed body larger than this goes plain
+	ikeyItemBytes      = 41                // ,"ikey":"<16 + up to 11 + 1 + up to 3>"
+	tokenBytes         = 60                // ,"batch":"<32 hex>:<up to 16 digits>"
+	maxRetryAfter      = 300 * time.Second // a longer Retry-After is treated as this
+	keepAliveIdle      = 30 * time.Second  // an idle connection is closed after this
+	pointIdleConn      = 15 * time.Second  // an idle per-point connection is closed after this (before a server's own idle limit)
+	pointMaxIdle       = 32                // idle per-point connections kept for the host
+	senderIdleExit     = 30 * time.Second  // the flusher ends when nothing has been queued for this long
+	maxAnswerBytes     = 64 << 10          // the part of an answer that is read
+	maxStatNameLength  = 128
+	maxAbsNumber       = 1e15
+	maxAbsCount        = 1000000000000000 // 1e15 as an integer
+	batchSuffix        = "]}"
+	userAgent          = "ezstat-go/" + Version
 	// serverTrimSet is the whitespace the server's trim removes from both
 	// ends of a stat name. Only these characters.
 	serverTrimSet = "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
@@ -77,9 +108,43 @@ type Client struct {
 // Options configures a client made with NewClientWithOptions. The zero
 // value gives the same client as NewClient.
 type Options struct {
-	// Batch turns on batching: points are kept in memory and sent several
-	// to a request. Off unless set.
+	// Batch is kept for 0.2 code: batching is on by default since 0.4.0, so
+	// it changes nothing. Use DisableBatching to turn batching off.
 	Batch bool
+	// DisableBatching sends every Count or Value call as its own request,
+	// as 0.2 did by default.
+	DisableBatching bool
+	// DisableCompression never compresses batches. By default a batch of 10
+	// points or more is zstd-compressed (level 3).
+	DisableCompression bool
+	// FlushInterval is how long the oldest waiting point may wait before its
+	// batch is sent. Zero or negative means the default, 10 seconds (or
+	// 1 second with Fast); more than 30 seconds is clamped to 30 seconds.
+	// An interval set here wins over Fast.
+	FlushInterval time.Duration
+	// Fast sends batches sooner: a 1 second flush interval instead of 10.
+	// FlushInterval, when set, wins over it. It only changes the timer, not
+	// the batch size.
+	Fast bool
+	// MaxTries is the number of tries per batch, the first included. Zero
+	// means the default, 5; at most 20.
+	MaxTries int
+	// BackoffBase is the base of the exponential retry backoff. Zero means
+	// the default, 500 ms.
+	BackoffBase time.Duration
+	// OnDrop, when set, is called when the buffer is full and its oldest
+	// point is dropped: n dropped now, total dropped so far. It runs on the
+	// goroutine that recorded the point and must not block.
+	OnDrop func(n int, total int64)
+	// FlushJitter spreads the timed flush: each timed flush waits the flush
+	// interval in use times a factor drawn from [1-FlushJitter,
+	// 1+FlushJitter], drawn again for every flush. nil means the default,
+	// 0.2 (8 s to 12 s with the 10 s default, 0.8 s to 1.2 s with Fast); a
+	// pointer to 0 turns it off (exactly the interval); values are clamped to
+	// 0..0.5, and NaN or an infinity means the default. The jittered wait is
+	// not clamped to 30 s: a 30 s interval may wait up to 36 s. A full batch
+	// never waits for it.
+	FlushJitter *float64
 	// Timeout is the request timeout. Zero means the default, 5 seconds.
 	Timeout time.Duration
 	// BaseURL is where points are sent. Empty means the default.
@@ -108,8 +173,13 @@ type Stats struct {
 	Dropped int64
 }
 
-// NewClient creates a new EzStat client.
+// NewClient creates a new EzStat client with batching on (see Options).
+// Call Close before the program exits.
 func NewClient(apiKey string) *Client {
+	return NewClientWithOptions(apiKey, Options{})
+}
+
+func newClient(apiKey string) *Client {
 	return &Client{
 		apiKey:  apiKey,
 		timeout: 5 * time.Second,
@@ -150,10 +220,33 @@ func newPointTransport() *http.Transport {
 	}
 }
 
+// resolveFlushInterval is the flush interval a client uses: the given one
+// when it is set, else 1 second with Fast, else the default 10 seconds. A
+// set interval wins over Fast. Zero or negative is not set, so it falls back
+// to the default (or to fast mode); more than 30 seconds is clamped to 30.
+func resolveFlushInterval(d time.Duration, fast bool) time.Duration {
+	// Zero is Go's "not set" (the zero Options equals NewClient), so Fast still applies.
+	// A negative value is given but invalid: like the other SDKs it uses the 10 s default,
+	// even with Fast.
+	if d < 0 {
+		return flushInterval
+	}
+	if d == 0 {
+		if fast {
+			return fastFlushInterval
+		}
+		return flushInterval
+	}
+	if d > maxFlushInterval {
+		return maxFlushInterval
+	}
+	return d
+}
+
 // NewClientWithOptions creates a new EzStat client with options. With the
 // zero Options it is the same as NewClient.
 func NewClientWithOptions(apiKey string, opts Options) *Client {
-	c := NewClient(apiKey)
+	c := newClient(apiKey)
 	if opts.DisableKeepAlive {
 		c.client.Transport.(*http.Transport).DisableKeepAlives = true
 	}
@@ -163,8 +256,23 @@ func NewClientWithOptions(apiKey string, opts Options) *Client {
 	if opts.BaseURL != "" {
 		c.baseURL = opts.BaseURL
 	}
-	if opts.Batch {
+	if !opts.DisableBatching {
 		c.batch = newBatcher(apiKey, c.baseURL, c.timeout, opts.Logger, c.counts)
+		c.batch.compress = !opts.DisableCompression
+		c.batch.flushInterval = resolveFlushInterval(opts.FlushInterval, opts.Fast)
+		if opts.MaxTries > 0 {
+			c.batch.maxTries = opts.MaxTries
+			if c.batch.maxTries > maxTriesLimit {
+				c.batch.maxTries = maxTriesLimit
+			}
+		}
+		if opts.BackoffBase > 0 {
+			c.batch.backoffBase = opts.BackoffBase
+		}
+		c.batch.onDrop = opts.OnDrop
+		if opts.FlushJitter != nil {
+			c.batch.flushJitter = clampFlushJitter(*opts.FlushJitter)
+		}
 	}
 	return c
 }
@@ -368,6 +476,23 @@ func (c *Client) Stats() Stats {
 	return c.counts.get()
 }
 
+// BatchPointsCap returns the most points the client puts in one batch: 1,000,
+// or 100 once the server answered a heavier batch with 429 and Retry-After.
+// Without batching it is 0.
+func (c *Client) BatchPointsCap() int {
+	if c.batch == nil {
+		return 0
+	}
+	c.batch.mu.Lock()
+	defer c.batch.mu.Unlock()
+	return c.batch.pointsCap
+}
+
+// Dropped returns how many points were dropped because the buffer was full.
+func (c *Client) Dropped() int64 {
+	return c.counts.get().Dropped
+}
+
 // DroppedLogLines returns how many of the client's log lines were dropped
 // because the logger was busy with other EzStat lines for longer than 2
 // seconds. The points they were about are still counted in Stats. Without
@@ -411,7 +536,7 @@ func (k *counters) record(err error) error {
 
 // item is one encoded point waiting to be sent.
 type item struct {
-	data []byte    // {"stat":…,"count":…} or {"stat":…,"value":…}
+	data []byte    // {"stat":…,"count":…,"t":… (the ikey and "}" are added when taken)
 	at   time.Time // when it was queued
 	seq  uint64    // order of queueing, from 1
 }
@@ -462,18 +587,139 @@ func (q *queue) popFront() item {
 
 // Outcome classes of one batch request.
 const (
-	accepted      = iota // stored
-	retryLater           // 503 or 429 with a usable Retry-After: nothing was stored
-	connectFailed        // no connection, so no byte of the request was sent
-	failed               // refused, or the outcome is unknown: never sent again
+	accepted        = iota // stored
+	retryable              // 502, 504, 429, 503, a timeout or a network error: sent again, same bytes
+	encodingRefused        // 415, or 400 to a zstd body: sent again uncompressed
+	failed                 // refused: never sent again
 )
 
 type outcome struct {
-	class      int
-	status     int
-	retryAfter time.Duration
-	detail     string
+	class         int
+	status        int
+	retryAfter    time.Duration
+	hasRetryAfter bool
+	detail        string
 }
+
+// noRetryMark is the text that makes an answer final, whatever its status.
+const noRetryMark = "do not retry"
+
+// answerSaysNoRetry reports whether the first 64 KiB of an answer body holds
+// "do not retry", in any case.
+func answerSaysNoRetry(body []byte) bool {
+	if len(body) > 64<<10 {
+		body = body[:64<<10]
+	}
+	return bytes.Contains(bytes.ToLower(body), []byte(noRetryMark))
+}
+
+// pending is one batch taken from the queue. It keeps its bytes, token and
+// ikeys until it is accepted or counted failed, so every try is the same
+// batch to the server.
+type pending struct {
+	body  []byte
+	zbody []byte // the zstd body, once made; nil when it goes plain
+	zdone bool
+	n     int
+	token string
+	tries int
+	items []item // the points of the batch, to put back when it is split
+}
+
+var (
+	zstdOnce sync.Once
+	zstdEnc  *zstd.Encoder
+)
+
+// zstdEncode compresses at level 3 with a 1 MiB window (the server refuses a
+// frame that declares more than 2 MiB). nil when compression is unavailable.
+func zstdEncode(src []byte) []byte {
+	zstdOnce.Do(func() {
+		enc, err := zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(zstdLevel)),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithWindowSize(1<<20))
+		if err == nil {
+			zstdEnc = enc
+		}
+	})
+	if zstdEnc == nil {
+		return nil
+	}
+	return zstdEnc.EncodeAll(src, make([]byte, 0, len(src)/2+64))
+}
+
+// BatchIkey is the ikey of point index of batch seq from a sender's
+// 16-character prefix: the prefix, seq in base 36, "-", index. It is 1 to 32
+// characters of [A-Za-z0-9_-], as the server requires.
+func BatchIkey(prefix string, seq uint64, index int) string {
+	return prefix + strconv.FormatUint(seq, 36) + "-" + strconv.Itoa(index)
+}
+
+// BackoffDelay is the wait before retry number tries (1 is the first retry):
+// base doubled per try, capped at 30 s, with jitter between half and all of
+// the step. r is a number in [0, 1).
+func BackoffDelay(tries int, r float64, base time.Duration) time.Duration {
+	if tries < 1 {
+		tries = 1
+	}
+	step := float64(backoffMax)
+	if tries < 40 {
+		if s := float64(base) * math.Pow(2, float64(tries)); s < step {
+			step = s
+		}
+	}
+	return time.Duration(step/2 + r*step/2)
+}
+
+// FlushWait is the wait of one timed flush: interval times a factor drawn
+// uniformly from [1-jitter, 1+jitter], with r a number in [0, 1) (values
+// outside are clamped). jitter is clamped to 0..MaxFlushJitter; NaN or an
+// infinity means DefaultFlushJitter. A jitter of 0 gives the interval itself.
+func FlushWait(interval time.Duration, jitter float64, r float64) time.Duration {
+	j := clampFlushJitter(jitter)
+	if j == 0 {
+		return interval
+	}
+	if math.IsNaN(r) {
+		r = 0.5
+	}
+	if r < 0 {
+		r = 0
+	} else if r > 1 {
+		r = 1
+	}
+	return time.Duration(float64(interval) * (1 + j*(2*r-1)))
+}
+
+// clampFlushJitter is the FlushJitter option as used.
+func clampFlushJitter(j float64) float64 {
+	switch {
+	case math.IsNaN(j) || math.IsInf(j, 0):
+		return DefaultFlushJitter
+	case j < 0:
+		return 0
+	case j > MaxFlushJitter:
+		return MaxFlushJitter
+	}
+	return j
+}
+
+// newFlushRand is a per-client source for the flush jitter, seeded from
+// crypto/rand so clients started together draw differently.
+func newFlushRand() func() float64 {
+	seed := time.Now().UnixNano() ^ int64(os.Getpid())<<20
+	var s [8]byte
+	if _, err := rand.Read(s[:]); err == nil {
+		seed = 0
+		for _, c := range s {
+			seed = seed<<8 | int64(c)
+		}
+	}
+	return mrand.New(mrand.NewSource(seed)).Float64
+}
+
+func itemSize(it *item) int { return len(it.data) + ikeyItemBytes + 1 }
 
 // batcher queues points and sends them in batches over one kept-alive
 // connection.
@@ -482,11 +728,25 @@ type batcher struct {
 	baseURL string
 	logger  *log.Logger
 	counts  *counters
-	prefix  []byte // {"ezkey":"…","data":[
+	prefix  []byte // {"ezkey":"…"
+
+	sender      string // 32 hex: this client's batch sender id
+	ikeyPrefix  string // 16 characters derived from the sender id
+	batchSeq    uint64 // seq of the last batch taken
+	carry       *pending
+	compress    bool
+	maxTries    int
+	backoffBase time.Duration
+	onDrop      func(n int, total int64)
 
 	// Timings, set in newBatcher. Tests may change them before the first
 	// point is queued.
 	flushInterval time.Duration
+	maxBatchBytes int
+	pointsCap     int            // points in one batch; 100 after a heavy batch got a 429 with Retry-After
+	flushJitter   float64        // 0..MaxFlushJitter
+	flushRand     func() float64 // the jitter's source, used under mu only
+	nextWait      time.Duration  // the drawn wait of the next timed flush; 0: draw when needed
 	connectWait   time.Duration
 	maxJitter     time.Duration
 	dial          func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -495,7 +755,7 @@ type batcher struct {
 	closeDone     chan struct{} // closed when Close has finished
 	closeErr      error         // what Close returned, read after closeDone
 	q             queue
-	qBytes        int    // sum of len(data) over q
+	qBytes        int    // sum of itemSize over q
 	seq           uint64 // seq of the last queued point
 	notBefore     time.Time
 	timeout       time.Duration
@@ -504,7 +764,7 @@ type batcher struct {
 	closed        bool
 	closeDeadline time.Time
 	inFlight      context.CancelFunc // ends the request under way, when there is one
-	rng           *rand.Rand
+	rng           *mrand.Rand
 
 	wake chan struct{} // something new to look at
 	stop chan struct{} // closed by close
@@ -527,19 +787,32 @@ func newBatcher(apiKey, baseURL string, timeout time.Duration, logger *log.Logge
 		logger:        logger,
 		logSem:        loggerSem(logger),
 		counts:        counts,
-		prefix:        []byte(`{"ezkey":` + string(key) + `,"data":[`),
+		prefix:        []byte(`{"ezkey":` + string(key)),
+		compress:      true,
+		maxTries:      maxTries,
+		backoffBase:   backoffBase,
 		flushInterval: flushInterval,
+		maxBatchBytes: maxBatchBytes,
+		pointsCap:     maxBatchPoints,
+		flushJitter:   DefaultFlushJitter,
+		flushRand:     newFlushRand(),
 		connectWait:   connectRetryWait,
 		maxJitter:     maxJitter,
 		dial:          nil, // set below to b.dialContext
 		timeout:       timeout,
 		idleExit:      senderIdleExit,
-		rng:           rand.New(rand.NewSource(time.Now().UnixNano())),
+		rng:           mrand.New(mrand.NewSource(time.Now().UnixNano())),
 		wake:          make(chan struct{}, 1),
 		stop:          make(chan struct{}),
 		done:          make(chan struct{}),
 		closeDone:     make(chan struct{}),
 	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		binaryFill(id[:], b.rng)
+	}
+	b.sender = hex.EncodeToString(id[:])
+	b.ikeyPrefix = base64.RawURLEncoding.EncodeToString(id[:12]) // 16 characters
 	b.dial = b.dialContext
 	b.transport = &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -617,13 +890,16 @@ func (b *batcher) addPoint(stat, field string, num []byte) error {
 	if err != nil {
 		return b.refuse("stat name is not valid")
 	}
-	data := make([]byte, 0, len(name)+len(field)+len(num)+10)
+	// The point carries the second it was recorded, so a retry stores the same
+	// (time, ikey) and the server's ikey dedupe drops the copy.
+	data := make([]byte, 0, len(name)+len(field)+len(num)+24)
 	data = append(data, `{"stat":`...)
 	data = append(data, name...)
 	data = append(data, field...)
 	data = append(data, num...)
-	data = append(data, '}')
-	if len(b.prefix)+len(data)+len(batchSuffix) > maxBatchBytes {
+	data = append(data, `,"t":`...)
+	data = strconv.AppendInt(data, time.Now().Unix(), 10)
+	if b.prefixLen()+len(data)+ikeyItemBytes+1+len(batchSuffix) > b.maxBatchBytes {
 		return b.refuse("point is too large for one batch")
 	}
 	return b.add(data)
@@ -649,22 +925,32 @@ func (b *batcher) add(data []byte) error {
 		}
 		return ErrClosed
 	}
-	if b.q.len() >= maxBufferPoints {
+	dropped := 0
+	if b.pendingLocked() >= maxBufferPoints && b.q.len() > 0 {
 		old := b.q.popFront()
-		b.qBytes -= len(old.data)
+		b.qBytes -= itemSize(&old)
 		b.counts.add(0, 0, 1)
+		dropped++
 	}
 	wasEmpty := b.q.len() == 0
 	b.seq++
-	b.q.push(item{data: data, at: time.Now(), seq: b.seq})
-	b.qBytes += len(data)
+	it := item{data: data, at: time.Now(), seq: b.seq}
+	b.q.push(it)
+	b.qBytes += itemSize(&it)
 	ready := b.readyLocked()
 	if !b.started {
 		b.started = true
 		b.done = make(chan struct{})
 		go b.run(b.done)
 	}
+	onDrop := b.onDrop
 	b.mu.Unlock()
+	if dropped > 0 && onDrop != nil {
+		func() {
+			defer func() { _ = recover() }() // a callback never breaks recording
+			onDrop(dropped, b.counts.get().Dropped)
+		}()
+	}
 	if wasEmpty || ready {
 		select {
 		case b.wake <- struct{}{}:
@@ -674,71 +960,108 @@ func (b *batcher) add(data []byte) error {
 	return nil
 }
 
-// readyLocked reports whether the queue holds at least one full batch.
-func (b *batcher) readyLocked() bool {
+// prefixLen is the bytes a body holds besides its points, at most.
+func (b *batcher) prefixLen() int { return len(b.prefix) + tokenBytes + 9 }
+
+// pendingLocked is the points not sent yet: the queue and a carried batch.
+func (b *batcher) pendingLocked() int {
 	n := b.q.len()
-	if n >= maxBatchPoints {
+	if b.carry != nil {
+		n += b.carry.n
+	}
+	return n
+}
+
+// readyLocked reports whether the queue holds at least one full batch: 1,000
+// points, or a JSON body over 64 KiB.
+func (b *batcher) readyLocked() bool {
+	if b.carry != nil {
 		return true
 	}
-	return n > 0 && len(b.prefix)+b.qBytes+(n-1)+len(batchSuffix) > maxBatchBytes
+	n := b.q.len()
+	if n >= b.pointsCap {
+		return true
+	}
+	return n > 0 && b.prefixLen()+b.qBytes+(n-1)+len(batchSuffix) > b.maxBatchBytes
 }
 
-// takeLocked removes the next batch from the front of the queue and returns
-// its body and number of points: at most maxBatchPoints points and
-// maxBatchBytes of body. When limited, only points with seq <= upTo count.
-func (b *batcher) takeLocked(limited bool, upTo uint64) ([]byte, int) {
-	body, n, _ := b.takeItemsLocked(limited, upTo)
-	return body, n
-}
-
-// takeItemsLocked is takeLocked, and also returns the items it removed, so
-// that a batch nothing was sent from can be put back at the front.
-func (b *batcher) takeItemsLocked(limited bool, upTo uint64) ([]byte, int, []item) {
-	size := len(b.prefix) + len(batchSuffix)
+// takeLocked returns the next batch: a carried one first (it goes again byte
+// for byte: same token, same ikeys), else a new one from the front of the
+// queue, of at most maxBatchPoints points and maxBatchBytes of body. When
+// limited, only points with seq <= upTo count. nil when there is none.
+func (b *batcher) takeLocked(limited bool, upTo uint64) *pending {
+	if b.carry != nil {
+		p := b.carry
+		b.carry = nil
+		return p
+	}
+	size := b.prefixLen() + len(batchSuffix)
 	n := 0
-	for n < b.q.len() && n < maxBatchPoints {
+	for n < b.q.len() && n < b.pointsCap {
 		it := b.q.at(n)
 		if limited && it.seq > upTo {
 			break
 		}
-		add := len(it.data)
+		add := itemSize(it)
 		if n > 0 {
 			add++
 		}
-		if size+add > maxBatchBytes {
+		if n > 0 && size+add > b.maxBatchBytes {
 			break
 		}
 		size += add
 		n++
 	}
 	if n == 0 {
-		return nil, 0, nil
+		return nil
 	}
+	seq := b.batchSeq + 1
+	token := b.sender + ":" + strconv.FormatUint(seq, 10)
 	body := make([]byte, 0, size)
 	body = append(body, b.prefix...)
+	body = append(body, `,"batch":"`...)
+	body = append(body, token...)
+	body = append(body, `","data":[`...)
 	items := make([]item, 0, n)
 	for i := 0; i < n; i++ {
 		if i > 0 {
 			body = append(body, ',')
 		}
 		it := b.q.popFront()
-		b.qBytes -= len(it.data)
+		b.qBytes -= itemSize(&it)
 		items = append(items, it)
 		body = append(body, it.data...)
+		body = append(body, `,"ikey":"`...)
+		body = append(body, BatchIkey(b.ikeyPrefix, seq, i)...)
+		body = append(body, `"}`...)
 	}
 	body = append(body, batchSuffix...)
-	return body, n, items
+	b.batchSeq = seq
+	b.nextWait = 0 // the next timed flush draws its own wait
+	return &pending{body: body, n: n, token: token, items: items}
 }
 
-// restoreLocked puts a batch back at the front of the queue: nothing from it
-// was sent. The caller holds b.mu.
-func (b *batcher) restoreLocked(items []item) {
-	if len(items) == 0 {
-		return
+// flushWaitLocked is the drawn wait of the next timed flush: the flush
+// interval in use times a factor drawn from [1-flushJitter, 1+flushJitter],
+// drawn when first needed after the last batch was taken (so again for every
+// flush) and kept until the next batch is taken. The caller holds b.mu; it
+// counts from the moment the oldest waiting point was queued (see run).
+func (b *batcher) flushWaitLocked() time.Duration {
+	if b.nextWait <= 0 {
+		r := 0.5
+		if b.flushRand != nil {
+			r = b.flushRand()
+		}
+		b.nextWait = FlushWait(b.flushInterval, b.flushJitter, r)
 	}
-	b.q.pushFront(items)
-	for _, it := range items {
-		b.qBytes += len(it.data)
+	return b.nextWait
+}
+
+// restoreLocked keeps a batch whole, to be sent first: same bytes, same
+// token, same ikeys, and its tries so far. The caller holds b.mu.
+func (b *batcher) restoreLocked(p *pending) {
+	if p != nil {
+		b.carry = p
 	}
 }
 
@@ -766,7 +1089,8 @@ func (b *batcher) lockSendUntil(budget time.Time) bool {
 }
 
 // run is the flusher. It sends a batch as soon as one is full, or when the
-// oldest waiting point has waited flushInterval.
+// oldest waiting point has waited the drawn flush wait (the flush interval in
+// use, spread by the flush jitter).
 func (b *batcher) run(done chan struct{}) {
 	defer close(done)
 	for {
@@ -776,10 +1100,10 @@ func (b *batcher) run(done chan struct{}) {
 			return
 		}
 		wait := time.Duration(-1) // nothing queued: wait for a point
-		if b.q.len() > 0 {
+		if b.pendingLocked() > 0 {
 			wait = 0
 			if !b.readyLocked() {
-				if w := b.flushInterval - time.Since(b.q.at(0).at); w > 0 {
+				if w := b.flushWaitLocked() - time.Since(b.q.at(0).at); w > 0 {
 					wait = w
 				}
 			}
@@ -801,7 +1125,7 @@ func (b *batcher) run(done chan struct{}) {
 				t.Stop()
 			case <-t.C:
 				b.mu.Lock()
-				gone := b.q.len() == 0 && !b.closed
+				gone := b.pendingLocked() == 0 && !b.closed
 				if gone {
 					b.started = false
 				}
@@ -833,10 +1157,10 @@ func (b *batcher) sendNext() {
 		b.mu.Unlock()
 		return
 	}
-	body, n := b.takeLocked(false, 0)
+	p := b.takeLocked(false, 0)
 	b.mu.Unlock()
-	if n > 0 {
-		b.deliver(body, n, time.Time{}, false)
+	if p != nil {
+		b.deliver(p, time.Time{}, false)
 	}
 }
 
@@ -874,20 +1198,20 @@ func (b *batcher) flush() error {
 			b.mu.Unlock()
 			break
 		}
-		body, n, items := b.takeItemsLocked(true, upTo)
+		p := b.takeLocked(true, upTo)
 		b.mu.Unlock()
-		if n == 0 {
+		if p == nil {
 			break
 		}
-		ok, started := b.deliver(body, n, budget, true)
+		ok, started := b.deliver(p, budget, true)
 		if !started {
 			b.mu.Lock()
-			b.restoreLocked(items)
+			b.restoreLocked(p) // kept whole: same bytes and tries next time
 			b.mu.Unlock()
 			break
 		}
 		if !ok {
-			lost += n
+			lost += p.n
 		}
 	}
 	if lost > 0 {
@@ -934,11 +1258,12 @@ func (b *batcher) close() error {
 		// The flusher still holds the send lock: what is queued is counted, and
 		// Close returns within its budget.
 		b.mu.Lock()
-		n := b.q.len()
+		n := b.pendingLocked()
 		for b.q.len() > 0 {
 			b.q.popFront()
 		}
 		b.qBytes = 0
+		b.carry = nil
 		b.mu.Unlock()
 		if n > 0 {
 			b.fail(n, "the client closed before it could be sent")
@@ -950,11 +1275,12 @@ func (b *batcher) close() error {
 			b.mu.Lock()
 			if !time.Now().Before(deadline) {
 				// Out of time: what is left is not sent.
-				n := b.q.len()
+				n := b.pendingLocked()
 				for b.q.len() > 0 {
 					b.q.popFront()
 				}
 				b.qBytes = 0
+				b.carry = nil
 				b.mu.Unlock()
 				if n > 0 {
 					b.fail(n, "the client closed before it could be sent")
@@ -962,13 +1288,13 @@ func (b *batcher) close() error {
 				}
 				break
 			}
-			body, n := b.takeLocked(false, 0)
+			p := b.takeLocked(false, 0)
 			b.mu.Unlock()
-			if n == 0 {
+			if p == nil {
 				break
 			}
-			if ok, _ := b.deliver(body, n, deadline, false); !ok {
-				lost += n
+			if ok, _ := b.deliver(p, deadline, false); !ok {
+				lost += p.n
 			}
 		}
 	}
@@ -996,15 +1322,24 @@ func (b *batcher) close() error {
 	return err
 }
 
-// deliver sends one batch, and sends it again only when the server said
-// nothing was stored or the connection could not be opened, at most
-// maxTries times in all. It reports whether the server accepted the batch.
-// budget, when set, is the time by which delivery must be over.
-// It reports whether the server accepted the batch, and whether anything
-// was started at all: with keepUnsent a flush budget that runs out before the
-// first attempt leaves the batch queued instead of counting it failed.
-func (b *batcher) deliver(body []byte, n int, budget time.Time, keepUnsent bool) (bool, bool) {
-	for try := 1; ; try++ {
+// deliver sends one batch, retrying 502, 504, timeouts and network errors,
+// and 429 or 503 that carry a Retry-After, with exponential backoff and jitter (a Retry-After is honoured), at
+// most maxTries tries in all. Every try sends the same bytes (same token, same
+// ikeys), so a batch that was partly stored before an error is not stored
+// twice. budget, when set, is the time by which delivery must be over. It
+// reports whether the server accepted the batch, and whether it is settled:
+// with keepUnsent a budget that runs out before the next try returns
+// (false, false), and the caller keeps the batch whole, its tries included.
+func (b *batcher) deliver(p *pending, budget time.Time, keepUnsent bool) (bool, bool) {
+	n := p.n
+	b.mu.Lock()
+	limit := b.maxTries
+	base := b.backoffBase
+	b.mu.Unlock()
+	if limit <= 0 {
+		limit = maxTries
+	}
+	for {
 		if !b.waitNotBefore(budget) {
 			b.mu.Lock()
 			closed := b.closed
@@ -1015,27 +1350,96 @@ func (b *batcher) deliver(body []byte, n int, budget time.Time, keepUnsent bool)
 			b.fail(n, "the client closed before it could be sent")
 			return false, true
 		}
-		out := b.post(body, b.budget(budget))
+		p.tries++
+		out := b.post(p, b.budget(budget))
 		switch out.class {
 		case accepted:
 			b.counts.add(int64(n), 0, 0)
 			return true, true
-		case retryLater:
-			b.pushNotBefore(out.retryAfter + b.jitter())
-			if try >= maxTries {
-				b.fail(n, fmt.Sprintf("HTTP %d with Retry-After, %d tries", out.status, try))
+		case encodingRefused:
+			// The server takes no zstd: this batch and every later one go plain,
+			// the same JSON bytes, so the token and ikeys are unchanged. Not a try.
+			b.mu.Lock()
+			b.compress = false
+			b.mu.Unlock()
+			p.tries--
+		case retryable:
+			if out.status == http.StatusTooManyRequests && out.hasRetryAfter && p.n > reducedBatchPoints && len(p.items) == p.n {
+				// Nothing was stored on a 429: the points go back to the front,
+				// in order, and leave again as batches of at most 100.
+				b.pushNotBefore(out.retryAfter + b.jitter())
+				b.splitBack(p, true)
 				return false, true
 			}
-		case connectFailed:
-			b.pushNotBefore(b.connectWait + b.jitter())
-			if try >= maxTries {
-				b.fail(n, fmt.Sprintf("could not connect, %d tries", try))
+			if out.hasRetryAfter {
+				b.pushNotBefore(out.retryAfter + b.jitter())
+			} else {
+				b.mu.Lock()
+				r := b.rng.Float64()
+				b.mu.Unlock()
+				b.pushNotBefore(BackoffDelay(p.tries, r, base))
+			}
+			if p.tries >= limit {
+				if !out.hasRetryAfter && (out.status == http.StatusTooManyRequests || out.status == http.StatusServiceUnavailable) {
+					// A 429 or 503 that never named a wait: nothing was stored and
+					// nothing failed. The points go back to the front of the buffer
+					// and the client rests one more (capped) backoff step first.
+					b.mu.Lock()
+					r := b.rng.Float64()
+					b.mu.Unlock()
+					b.pushNotBefore(BackoffDelay(p.tries+1, r, base))
+					b.splitBack(p, false)
+					return false, true
+				}
+				b.fail(n, fmt.Sprintf("%s, %d tries", out.detail, p.tries))
 				return false, true
 			}
 		default:
 			b.fail(n, out.detail)
 			return false, true
 		}
+	}
+}
+
+// splitBack puts the points of p
+// back at the front of the queue, in their order with their own time. With
+// lower it also lowers the points cap to 100 for good (a 429 with Retry-After);
+// without it the cap stays (a 429 or 503 that never named a wait). They
+// are not failed. When the buffer would pass its bound the oldest are dropped
+// and counted, as add does. p is emptied, so the caller counts nothing lost.
+func (b *batcher) splitBack(p *pending, lower bool) {
+	b.mu.Lock()
+	if lower && b.pointsCap > reducedBatchPoints {
+		b.pointsCap = reducedBatchPoints
+	}
+	items := p.items
+	p.items = nil
+	p.n = 0
+	over := len(items) + b.q.len() - maxBufferPoints
+	dropped := 0
+	if over > 0 {
+		if over > len(items) {
+			over = len(items)
+		}
+		items = items[over:]
+		dropped = over
+		b.counts.add(0, 0, int64(dropped))
+	}
+	for i := range items {
+		b.qBytes += itemSize(&items[i])
+	}
+	b.q.pushFront(items)
+	onDrop := b.onDrop
+	b.mu.Unlock()
+	if dropped > 0 && onDrop != nil {
+		func() {
+			defer func() { _ = recover() }()
+			onDrop(dropped, b.counts.get().Dropped)
+		}()
+	}
+	select {
+	case b.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -1100,10 +1504,25 @@ func (b *batcher) jitter() time.Duration {
 }
 
 // post sends one batch request and sorts the answer into an outcome class.
-func (b *batcher) post(body []byte, budget time.Time) outcome {
+func (b *batcher) post(p *pending, budget time.Time) outcome {
 	b.mu.Lock()
 	timeout := b.timeout
+	compress := b.compress
 	b.mu.Unlock()
+	body := p.body
+	compressed := false
+	if compress && p.n >= compressMinPoints {
+		if !p.zdone {
+			p.zdone = true
+			if z := zstdEncode(p.body); z != nil && len(z) <= maxCompressed {
+				p.zbody = z
+			}
+		}
+		if p.zbody != nil {
+			body = p.zbody
+			compressed = true
+		}
+	}
 	ctx := context.Background()
 	var deadline time.Time
 	if timeout > 0 {
@@ -1155,6 +1574,12 @@ func (b *batcher) post(body []byte, budget time.Time) outcome {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-EzStat-Strict", "1")
 	req.Header.Set("User-Agent", userAgent)
+	if p.token != "" {
+		req.Header.Set("X-Ez-Batch-Id", p.token)
+	}
+	if compressed {
+		req.Header.Set("Content-Encoding", "zstd")
+	}
 
 	resp, err := b.http.Do(req)
 	if err != nil {
@@ -1162,13 +1587,15 @@ func (b *batcher) post(body []byte, budget time.Time) outcome {
 		phaseMu.Lock()
 		connecting := asked && !got
 		phaseMu.Unlock()
+		// Sent or not, it goes again: the same token and ikeys let the server
+		// drop whatever part of the batch it already stored.
 		switch {
 		case connecting:
-			return outcome{class: connectFailed, detail: "could not connect"}
+			return outcome{class: retryable, detail: "could not connect"}
 		case isTimeout(err):
-			return outcome{class: failed, detail: "no answer in time; not sent again, it may have been stored"}
+			return outcome{class: retryable, detail: "no answer in time"}
 		default:
-			return outcome{class: failed, detail: "connection lost; not sent again, it may have been stored"}
+			return outcome{class: retryable, detail: "connection lost"}
 		}
 	}
 	answer, readErr := io.ReadAll(io.LimitReader(resp.Body, maxAnswerBytes))
@@ -1184,10 +1611,18 @@ func (b *batcher) post(body []byte, budget time.Time) outcome {
 			return outcome{class: failed, status: status, detail: fmt.Sprintf("HTTP %d with an error answer", status)}
 		}
 		return outcome{class: accepted, status: status}
-	case status == http.StatusServiceUnavailable || status == http.StatusTooManyRequests:
-		if wait, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
-			return outcome{class: retryLater, status: status, retryAfter: wait}
+	case compressed && (status == http.StatusUnsupportedMediaType || status == http.StatusBadRequest):
+		// 415: no zstd here. 400 to a zstd body: a server with decoding off read
+		// the zstd bytes as JSON. The batch goes again uncompressed.
+		return outcome{class: encodingRefused, status: status, detail: fmt.Sprintf("HTTP %d", status)}
+	case status == http.StatusTooManyRequests || status == http.StatusBadGateway ||
+		status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout:
+		if answerSaysNoRetry(answer) {
+			return outcome{class: failed, status: status, detail: fmt.Sprintf("HTTP %d, the server said not to retry", status)}
 		}
+		wait, ok := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return outcome{class: retryable, status: status, retryAfter: wait, hasRetryAfter: ok,
+			detail: fmt.Sprintf("HTTP %d", status)}
 	}
 	return outcome{class: failed, status: status, detail: fmt.Sprintf("HTTP %d", status)}
 }
@@ -1456,4 +1891,11 @@ func strictEscape(key string) string {
 		}
 	}
 	return b.String()
+}
+
+// binaryFill fills b from r when crypto/rand fails (it practically never does).
+func binaryFill(b []byte, r *mrand.Rand) {
+	for i := range b {
+		b[i] = byte(r.Intn(256))
+	}
 }

@@ -18,8 +18,9 @@ import (
 )
 
 func main() {
-    // Initialize with your API key
+    // Initialize with your API key. Batching is on: Close sends what is still waiting.
     client := ezstat.NewClient("your_api_key_here")
+    defer client.Close()
 
     // Track counts (increment by 1)
     client.Count("page_views", 1)
@@ -73,35 +74,66 @@ client.CountAsync("page_views", 1)
 client.ValueAsync("load_time", 42.5)
 ```
 
-## Batching (optional)
+## Batching (on by default)
 
-By default each `Count` and `Value` call sends one request, exactly as before.
-
-Turn on batching to send many points in one request:
+Since 0.4.0, `Count` and `Value` keep points in memory and send them together. Go has no exit
+hook: call `defer client.Close()` in `main`, so the points still waiting are sent before your
+program exits. To send each point in its own request, as 0.2 did by default:
 
 ```go
-client := ezstat.NewClientWithOptions("your_api_key_here", ezstat.Options{Batch: true})
-defer client.Close()
+client := ezstat.NewClientWithOptions("your_api_key_here", ezstat.Options{DisableBatching: true})
 ```
-
-Go has no exit hook: call `defer client.Close()` in `main`, so the points still waiting are
-sent before your program exits.
 
 With batching on:
 
-- Points are kept in memory and sent together. A batch is sent when it holds 100 points,
-  when it reaches 7 KB, or when its oldest point is one second old, whichever comes first.
+<- A batch is sent when its oldest point has waited the flush interval (10 seconds by
+  default), or at once when the waiting points reach 1,000 points or 64 KiB of JSON,
+  whichever comes first. A request never carries more than 1,000 points (the server takes at
+  most 1,000 points or 1,000,000 bytes per request) or 64 KiB of JSON; more points are split.
+  With typical points (50 to 90 bytes each) the 64 KiB cap is usually reached first.
+- The flush interval is configurable per client: `Options{FlushInterval: 5 * time.Second}`
+  sends a batch when its oldest point has waited that long. More than 30 seconds is clamped
+  to 30 seconds; zero or negative means the default of 10 seconds. `Options{Fast: true}` uses
+  a 1 second flush interval instead, and an explicit `FlushInterval` wins over it.
+- The timed flush is spread by `Options.FlushJitter` (default 0.2): each timed flush waits the
+  flush interval in use times a factor drawn uniformly between 0.8 and 1.2 (8 to 12 seconds by
+  default, 0.8 to 1.2 seconds in fast mode), drawn again for every flush, so processes started
+  together do not all flush at the same moment. `Options.FlushJitter` sets the spread: a
+  pointer to `0` turns it off (the wait is then exactly the flush interval), values above 0.5
+  count as 0.5. The jittered wait is not clamped to 30 seconds: a 30 second interval may wait
+  up to 36 seconds. A full batch (1,000 points or 64 KiB), `Flush()`, `Close()` and retries
+  never wait for it.
 - Points still waiting are sent when you call `client.Close()`, for example with `defer` in
   `main` or when a worker shuts down. Call `client.Flush()` to send them now and keep going.
+- A batch of 10 points or more is compressed with zstd (level 3); smaller batches go
+  uncompressed. If the server answers 415, or 400 to a compressed body, the same batch is sent
+  again uncompressed and the client stops compressing. `Options.DisableCompression` turns
+  compression off.
+- Each point carries the second it was recorded (`t`). Each batch carries one batch id
+  (`"batch": "<sender>:<seq>"`, also sent as the `X-Ez-Batch-Id` header), and each point an
+  `ikey` derived from it. A retry sends the same bytes, so a batch that was partly stored before
+  an error is not stored twice.
+- A batch is retried on 502 and 504, on a timeout and on a lost or refused connection, and on
+  429 or 503 (a usable `Retry-After` header, in seconds or as an HTTP date, is honoured). A 429
+  or 503 without one is retried with the same backoff; after the last try the batch is not
+  failed and not lost: its points go back to the front of the buffer, in order and with their
+  own `t`, and the client rests another backoff step before sending again. They are dropped
+  (and counted as dropped) only if the buffer is full. An answer whose body says "do not retry" (any case, first 64 KiB) is final whatever its
+  status. Retries use exponential backoff and jitter (0.5 s doubling, at most 30 s between
+  tries; a `Retry-After` is honoured, up to 300 seconds), and a dial never waits longer than
+  the request timeout. Each batch is tried at most five times (`Options.MaxTries`). Any other
+  answer, 4xx included, is not retried.
+- A batch can be too heavy for the server's per-minute budget, so that it gets 429 with
+  `Retry-After` on every try. When a batch of more than 100 points gets such a 429, the client
+  lowers its batch size cap from 1,000 to 100 points for the rest of its life and puts the
+  points back at the front of the buffer, in order and with the time they were recorded. They
+  leave again in batches of at most 100 points; they are not counted as failed or dropped
+  (the buffer bound still applies). A 429 for a batch of 100 points or fewer is retried as
+  usual. `client.BatchPointsCap()` returns the current cap.
 - Batches reuse one open connection.
 - Up to 10,000 points can wait. If more arrive, for example while the network is down, the
-  oldest are dropped and counted.
-- A batch is sent again only when nothing from it was stored: when the server answers 503 or
-  429 with a `Retry-After` header (the client waits that long, up to 300 seconds, plus up to
-  one second), or when the connection could not be opened. Only a failure to connect is
-  retried besides those two answers, and a dial never waits longer than the request timeout.
-  Each batch is tried at most three times. A batch that timed out or lost its connection is
-  not sent again, because it may already be stored.
+  oldest are dropped, counted in `client.Stats().Dropped` (also `client.Dropped()`), and passed
+  to `Options.OnDrop(n, total)` when you set it.
 - `Count` and `Value` return `nil` when the point is queued. `CountAsync` and `ValueAsync`
   queue the point the same way.
 - `client.Stats()` returns how many points were sent, failed and dropped. Without batching
@@ -115,14 +147,17 @@ With batching on:
 
 Good to know:
 
+- Alert delay can be up to the flush interval; use fast mode for alert-critical keys.
+- Flush times are randomized by up to 20% to spread load.
+- Points still in the buffer when the process is killed or ends without a normal exit are not sent unless flush or close was called first.
 - The server stores a batch whole or not at all. The client checks each stat name and number
   before queueing it, so one invalid point does not hold back the others; `Count` and `Value`
   return an error wrapping `ErrInvalidPoint` for a point they refuse. Use each stat name for
   one kind of point: counts or values.
-- Each point is timed when its batch arrives, normally within about a second of the call.
+- Each point is timed when it is recorded (whole seconds, from this machine's clock).
 - Create one client and reuse it. If a program ends without calling `Close`, for example when
   it is killed, or when it calls `os.Exit` or `log.Fatal` (these skip deferred calls), the
-  points still waiting in it are lost.
+  points still waiting in it are not sent.
 
 ## API
 
@@ -159,7 +194,24 @@ Creates a new EzStat client with options. With the zero `Options` it is the same
 `NewClient`.
 
 - `apiKey` (string): Your EzStat API key
-- `opts.Batch` (bool): Send points in batches (see above). Off unless set.
+- `opts.DisableBatching` (bool): Send each point at once instead of in batches. Batching is
+  on unless set. `opts.Batch` is kept for 0.2 code and changes nothing.
+- `opts.DisableCompression` (bool): Never compress batches.
+- `opts.FlushInterval` (time.Duration): How long the oldest waiting point may wait before its
+  batch is sent. Zero or negative means the default, 10 seconds (1 second with `Fast`); more
+  than 30 seconds is clamped to 30 seconds. An interval set here wins over `Fast`.
+- `opts.Fast` (bool): Use a 1 second flush interval instead of 10 seconds. It only changes the
+  timer, not the batch size, and `FlushInterval` wins over it when set.
+- `opts.MaxTries` (int): Tries per batch, the first included. Zero means 5; at most 20.
+- `opts.BackoffBase` (time.Duration): Base of the retry backoff. Zero means 500 ms.
+- `opts.OnDrop` (func(n int, total int64)): Called when the buffer is full and its oldest point
+  is dropped. It must not block.
+- `opts.FlushJitter` (*float64): Spread of the timed flush. Each timed flush waits the flush
+  interval in use times a factor drawn from `[1 - FlushJitter, 1 + FlushJitter]`, again for
+  every flush. nil means the default, 0.2 (8 s to 12 s with the 10 s default, 0.8 s to 1.2 s
+  with `Fast`); a pointer to `0` turns it off (exactly the flush interval); values above 0.5
+  count as 0.5. The jittered wait is not clamped to 30 seconds: a 30 second interval may wait
+  up to 36 seconds. Example: `off := 0.0; ezstat.Options{FlushJitter: &off}`.
 - `opts.Timeout` (time.Duration): Request timeout. Zero means the default, 5 seconds. With
   batching on, `Flush` and `Close` also spend at most this long sending the points still
   waiting.
