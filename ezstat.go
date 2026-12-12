@@ -4,7 +4,7 @@
 // (batching is on by default); Options{DisableBatching: true} sends every
 // Count or Value call as its own request. Go has no exit hook: call Close
 // before the program exits (for example with defer in main), or points still
-// waiting are lost.
+// waiting are not sent.
 package ezstat
 
 import (
@@ -36,7 +36,7 @@ import (
 
 // Version is the version of this SDK. Batch requests send it in the
 // User-Agent header.
-const Version = "0.4.1"
+const Version = "0.4.2"
 
 // Flush jitter: a timed flush waits the flush interval in use (10 s by
 // default, 1 s with Options.Fast, Options.FlushInterval when set) times a
@@ -1224,7 +1224,7 @@ func (b *batcher) close() error {
 	b.mu.Lock()
 	if b.closed {
 		// A second or concurrent Close waits for the first and reports what
-		// it reported: the points it was sending are not lost uncounted.
+		// it reported: the points it was sending are not left uncounted.
 		done := b.closeDone
 		b.mu.Unlock()
 		<-done
@@ -1406,7 +1406,7 @@ func (b *batcher) deliver(p *pending, budget time.Time, keepUnsent bool) (bool, 
 // lower it also lowers the points cap to 100 for good (a 429 with Retry-After);
 // without it the cap stays (a 429 or 503 that never named a wait). They
 // are not failed. When the buffer would pass its bound the oldest are dropped
-// and counted, as add does. p is emptied, so the caller counts nothing lost.
+// and counted, as add does. p is emptied, so the caller counts nothing twice.
 func (b *batcher) splitBack(p *pending, lower bool) {
 	b.mu.Lock()
 	if lower && b.pointsCap > reducedBatchPoints {

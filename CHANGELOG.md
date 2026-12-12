@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.2
+
+- Test wording cleanup.
+
+## 0.4.1
 
 - Flush jitter: a timed flush now waits the flush interval in use (10 s by default, 1 s with
   `Options.Fast`, `Options.FlushInterval` when set) times a factor drawn uniformly from 0.8 to
