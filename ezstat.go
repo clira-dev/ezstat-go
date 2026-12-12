@@ -36,7 +36,7 @@ import (
 
 // Version is the version of this SDK. Batch requests send it in the
 // User-Agent header.
-const Version = "0.4.2"
+const Version = "0.4.3"
 
 // Flush jitter: a timed flush waits the flush interval in use (10 s by
 // default, 1 s with Options.Fast, Options.FlushInterval when set) times a

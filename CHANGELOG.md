@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3 (2026-12-12)
+
+- No code changes since 0.4.2; version kept in step with the other EzStat SDKs.
+
 ## 0.4.2
 
 - Test wording cleanup.

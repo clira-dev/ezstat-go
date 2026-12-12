@@ -31,7 +31,7 @@ func jitterSeq(values ...float64) func() float64 {
 }
 
 func TestFlushJitterVersionAndDefaults(t *testing.T) {
-	if Version != "0.4.2" || userAgent != "ezstat-go/0.4.2" {
+	if Version != "0.4.3" || userAgent != "ezstat-go/0.4.3" {
 		t.Fatalf("version %q, user agent %q", Version, userAgent)
 	}
 	if DefaultFlushJitter != 0.2 || MaxFlushJitter != 0.5 {

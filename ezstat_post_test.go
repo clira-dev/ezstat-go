@@ -114,7 +114,7 @@ func TestPlainOKBodyThatIsNotJSONIsSuccess(t *testing.T) {
 }
 
 func TestVersionIs041(t *testing.T) {
-	if Version != "0.4.2" {
+	if Version != "0.4.3" {
 		t.Errorf("Version = %s", Version)
 	}
 }
